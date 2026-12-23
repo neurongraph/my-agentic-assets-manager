@@ -113,8 +113,12 @@ def sync_registries_action():
         config = UserConfig()
     manager = CatalogManager(config)
     console.print("Pulling assets from GitHub...")
-    manager.update_registries()
-    console.print("[green]Registries updated successfully.[/green]")
+    results = manager.update_registries()
+    for name, err in results.items():
+        if err:
+            console.print(f"[red]{name}: {err}[/red]")
+        else:
+            console.print(f"[green]{name}: up to date[/green]")
 
 def manage_profiles_wizard():
     sub_choice = questionary.select(

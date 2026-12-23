@@ -303,8 +303,15 @@ def registry_update():
     config = get_user_config()
     manager = CatalogManager(config)
     console.print("Updating registries...")
-    manager.update_registries()
-    console.print("[green]Registries updated.[/green]")
+    results = manager.update_registries()
+    failed = {name: err for name, err in results.items() if err}
+    for name, err in results.items():
+        if err:
+            console.print(f"[red]{name}: {err}[/red]")
+        else:
+            console.print(f"[green]{name}: up to date[/green]")
+    if failed:
+        raise typer.Exit(code=1)
 
 @tool_app.command("list")
 def tool_list():

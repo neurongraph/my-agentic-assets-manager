@@ -1,8 +1,6 @@
 import shutil
 import subprocess
 from pathlib import Path
-from unittest.mock import MagicMock, patch
-
 import pytest
 
 from maam.catalog.manager import CatalogManager
@@ -103,34 +101,126 @@ def test_remove_asset(catalog_manager, tmp_path):
     assert catalog_manager.resolve_asset("agent", "to-remove") is None
 
 
-@patch("maam.catalog.manager.subprocess.run")
-def test_update_registries_sparse(mock_run, mock_home, monkeypatch):
+def _git(cwd, *args):
+    subprocess.run(["git", "-C", str(cwd), *args], check=True, capture_output=True)
+
+
+@pytest.fixture
+def remote_repo(tmp_path):
+    repo = tmp_path / "remote"
+    repo.mkdir()
+    _git(repo, "init", "-q", "-b", "main")
+    _git(repo, "config", "user.email", "t@example.com")
+    _git(repo, "config", "user.name", "t")
+    _git(repo, "config", "uploadpack.allowFilter", "true")
+    _git(repo, "config", "uploadpack.allowAnySHA1InWant", "true")
+    (repo / "skills" / "one").mkdir(parents=True)
+    (repo / "skills" / "one" / "SKILL.md").write_text("one")
+    (repo / "test").mkdir()
+    (repo / "test" / "test_a.py").write_text("x")
+    _git(repo, "add", ".")
+    _git(repo, "commit", "-q", "-m", "init")
+    return repo
+
+
+def _commit_file(repo, relpath, content):
+    path = repo / relpath
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_text(content)
+    _git(repo, "add", ".")
+    _git(repo, "commit", "-q", "-m", f"add {relpath}")
+
+
+def _manager(remote_repo, monkeypatch, mock_home):
     monkeypatch.setenv("MAAM_HOME", str(mock_home))
-
-    user_config = UserConfig(
+    config = UserConfig(
         managed_kinds=["skill", "agent"],
-        registries={"test-reg": RegistryConfig(url="https://github.com/user/repo")},
+        registries={"reg": RegistryConfig(url=f"file://{remote_repo}")},
     )
-    manager = CatalogManager(user_config)
+    return CatalogManager(config)
 
-    def side_effect(args, **kwargs):
-        if "clone" in args:
-            Path(args[-1]).mkdir(parents=True)
-        return MagicMock()
 
-    mock_run.side_effect = side_effect
+def test_update_registries_clones_lean_and_sparse(remote_repo, mock_home, monkeypatch):
+    manager = _manager(remote_repo, monkeypatch, mock_home)
 
+    assert manager.update_registries() == {"reg": None}
+
+    reg = mock_home / "registries" / "reg"
+    assert (reg / "skills" / "one" / "SKILL.md").exists()
+    assert not (reg / "test").exists()
+    assert manager._is_lean_clone(reg)
+
+
+def test_update_registries_fetches_new_commits(remote_repo, mock_home, monkeypatch):
+    manager = _manager(remote_repo, monkeypatch, mock_home)
     manager.update_registries()
 
-    calls = [call.args[0] for call in mock_run.call_args_list]
+    _commit_file(remote_repo, "skills/two/SKILL.md", "two")
+    _commit_file(remote_repo, "test/test_b.py", "y")
 
-    # 1. Clone with sparse and filter
-    assert any("--sparse" in args and "--filter=blob:none" in args for args in calls)
+    assert manager.update_registries() == {"reg": None}
 
-    # 2. Sparse-checkout set with patterns
-    set_call = next(
-        args for args in calls if "sparse-checkout" in args and "set" in args
+    reg = mock_home / "registries" / "reg"
+    assert (reg / "skills" / "two" / "SKILL.md").exists()
+    assert not (reg / "test").exists()
+    count = subprocess.run(
+        ["git", "-C", str(reg), "rev-list", "--count", "HEAD"],
+        capture_output=True,
+        text=True,
+    ).stdout.strip()
+    assert count == "1"
+
+
+def test_update_registries_survives_force_push(remote_repo, mock_home, monkeypatch):
+    manager = _manager(remote_repo, monkeypatch, mock_home)
+    manager.update_registries()
+
+    _git(remote_repo, "commit", "-q", "--amend", "-m", "rewritten")
+    _commit_file(remote_repo, "skills/three/SKILL.md", "three")
+
+    assert manager.update_registries() == {"reg": None}
+    assert (mock_home / "registries" / "reg" / "skills" / "three").exists()
+
+
+def test_update_registries_slims_full_clone(remote_repo, mock_home, monkeypatch):
+    manager = _manager(remote_repo, monkeypatch, mock_home)
+    reg = mock_home / "registries" / "reg"
+    reg.parent.mkdir(parents=True)
+    subprocess.run(
+        ["git", "clone", "-q", f"file://{remote_repo}", str(reg)], check=True
     )
-    assert "assets" in set_call
-    assert "skills" in set_call
-    assert "agents" in set_call
+    (reg / ".DS_Store").write_text("untracked noise")
+    assert not manager._is_lean_clone(reg)
+
+    assert manager.update_registries() == {"reg": None}
+
+    assert manager._is_lean_clone(reg)
+    assert not (reg / "test").exists()
+    assert (reg / "skills" / "one" / "SKILL.md").exists()
+    assert not list(reg.parent.glob(".reg.*"))
+
+
+def test_update_registries_keeps_full_clone_with_tracked_changes(
+    remote_repo, mock_home, monkeypatch
+):
+    manager = _manager(remote_repo, monkeypatch, mock_home)
+    reg = mock_home / "registries" / "reg"
+    reg.parent.mkdir(parents=True)
+    subprocess.run(
+        ["git", "clone", "-q", f"file://{remote_repo}", str(reg)], check=True
+    )
+    (reg / "skills" / "one" / "SKILL.md").write_text("locally edited")
+
+    results = manager.update_registries()
+
+    assert "local changes" in results["reg"]
+    assert (reg / "skills" / "one" / "SKILL.md").read_text() == "locally edited"
+
+
+def test_update_registries_reports_clone_failure(tmp_path, mock_home, monkeypatch):
+    manager = _manager(tmp_path / "does-not-exist", monkeypatch, mock_home)
+
+    results = manager.update_registries()
+
+    assert results["reg"] and "clone failed" in results["reg"]
+    assert not (mock_home / "registries" / "reg").exists()
