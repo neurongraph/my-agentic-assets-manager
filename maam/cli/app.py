@@ -15,6 +15,7 @@ from maam.catalog.manager import CatalogManager
 from maam.tools.manager import ToolManager
 from maam.core.service import MAAMService
 from maam.validate.health import HealthChecker
+from maam.discovery import AGENTS as DISCOVERY_AGENTS, discover as discover_skills
 
 app = typer.Typer(
     name="maam",
@@ -27,12 +28,14 @@ registry_app = typer.Typer(name="registry", help="Manage remote registries.")
 tool_app = typer.Typer(name="tool", help="Manage tools and capabilities.")
 profile_app = typer.Typer(name="profile", help="Manage reusable profiles.")
 project_app = typer.Typer(name="project", help="Manage project configuration.")
+skills_app = typer.Typer(name="skills", help="Inspect skills for the current project.")
 
 app.add_typer(asset_app)
 app.add_typer(registry_app)
 app.add_typer(tool_app)
 app.add_typer(profile_app)
 app.add_typer(project_app)
+app.add_typer(skills_app)
 
 console = Console()
 
@@ -422,6 +425,119 @@ def project_init(
     if profile:
         console.print(f"Bound to profile: [cyan]{profile}[/cyan]")
     console.print("Run 'maam sync' to materialize assets.")
+
+def _print_agent_skills(agent: str, cwd: Path):
+    found = discover_skills(agent, cwd)
+    table = Table(title=f"{agent}: skills auto-available from {cwd}")
+    id_width = max((len(sk.id) for sk in found), default=5)
+    scope_width = max((len(sk.scope) for sk in found), default=5)
+    notes_width = max((len(sk.notes) + 12 for sk in found), default=5)
+    table.add_column("Skill", style="green", no_wrap=True, min_width=id_width)
+    table.add_column("Scope", style="cyan", no_wrap=True, min_width=scope_width)
+    table.add_column("Notes", style="yellow", no_wrap=True, min_width=min(notes_width, 24))
+    table.add_column("Description", no_wrap=True, overflow="ellipsis", ratio=1)
+    for skill in sorted(found, key=lambda s: (s.scope, s.id)):
+        notes = ", ".join(n for n in (skill.notes, "overridden" if skill.overridden else "") if n)
+        style = "dim" if skill.overridden else None
+        table.add_row(skill.id, skill.scope, notes, skill.description, style=style)
+    if found:
+        table.expand = True
+        console.print(table)
+    else:
+        console.print(f"[yellow]{agent}: no skills auto-discovered from {cwd}[/yellow]")
+
+
+def _print_maam_project_skills(project_dir: Path):
+    service = MAAMService(get_user_config(), project_dir)
+    desired = [d for d in service.resolve_desired() if d[1] == "skill"]
+    if not desired:
+        console.print("[yellow]maam: no skills resolved for this project (check project.yaml, profile, tool capabilities).[/yellow]")
+        return
+
+    state = load_model(ProjectState, get_project_state_path(project_dir))
+    deployed = {(r.asset_name, r.asset_kind, r.tool) for r in state.deployments}
+
+    table = Table(title="maam project skills (what 'maam sync' deploys)")
+    table.add_column("Skill", style="green", no_wrap=True)
+    table.add_column("Tool", style="magenta", no_wrap=True)
+    table.add_column("Version", no_wrap=True)
+    table.add_column("Target", overflow="fold")
+    table.add_column("Deployed", no_wrap=True)
+    table.add_column("Description", no_wrap=True, overflow="ellipsis")
+
+    for name, kind, tool in sorted(desired, key=lambda x: (x[0], x[2])):
+        resolved = service.catalog.resolve_asset(kind, name)
+        if not resolved:
+            continue
+        _, _, manifest = resolved
+        target = service.tools.resolve_target_path(tool, kind, project_dir)
+        rel_target = str((target / name).relative_to(project_dir.resolve())) if target else "-"
+        table.add_row(
+            name,
+            tool,
+            manifest.version,
+            rel_target,
+            "[green]yes[/green]" if (name, kind, tool) in deployed else "[yellow]no[/yellow]",
+            manifest.description,
+        )
+    console.print(table)
+
+
+def _print_catalog_skills():
+    all_assets = CatalogManager(get_user_config()).list_assets()
+    skills = sorted(k for k in all_assets if k[0] == "skill")
+    if not skills:
+        console.print("No skills found in the maam catalog.")
+        return
+
+    table = Table(title="maam catalog skills (installable, not necessarily active)")
+    table.add_column("Skill", style="green", no_wrap=True)
+    table.add_column("Version", no_wrap=True)
+    table.add_column("Source", style="blue")
+    table.add_column("Description", no_wrap=True, overflow="ellipsis")
+    for key in skills:
+        matches = all_assets[key]
+        source_name, _, manifest = matches[0]
+        dup = f" (+{len(matches)-1} more)" if len(matches) > 1 else ""
+        table.add_row(key[1], manifest.version, f"{source_name}{dup}", manifest.description)
+    console.print(table)
+
+
+@skills_app.command("available")
+def skills_available(
+    agent: str = typer.Option(
+        "all", "--agent", "-a", help="Agent to inspect: claude, opencode, or all."
+    ),
+    catalog: bool = typer.Option(
+        False, "--catalog", "-c", help="Also list every skill in the maam catalog."
+    ),
+):
+    """Show skills each coding agent auto-loads from the current directory (read-only)."""
+    agents = list(DISCOVERY_AGENTS) if agent == "all" else [agent]
+    for name in agents:
+        if name not in DISCOVERY_AGENTS:
+            console.print(f"[red]Unknown agent '{agent}'. Choose from: {', '.join(DISCOVERY_AGENTS)}, all.[/red]")
+            raise typer.Exit(1)
+
+    project_dir = get_project_dir()
+    for name in agents:
+        _print_agent_skills(name, project_dir)
+        console.print()
+
+    if get_project_config_path(project_dir).exists():
+        _print_maam_project_skills(project_dir)
+    else:
+        console.print("[dim]No .maam/project.yaml here; run 'maam project init' to manage skills for this directory.[/dim]")
+
+    if catalog:
+        console.print()
+        _print_catalog_skills()
+
+    console.print(
+        "\n[dim]Built-in/bundled skills and .claude/commands are not listed. "
+        "Claude loads nested .claude/skills below the start directory lazily.[/dim]"
+    )
+
 
 if __name__ == "__main__":
     app()

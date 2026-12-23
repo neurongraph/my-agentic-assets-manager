@@ -44,19 +44,17 @@ class MAAMService:
                 return None
         return None
 
-    def sync(self) -> List[DeploymentRecord]:
+    def resolve_desired(self) -> Set[Tuple[str, AssetKind, str]]:
         """
-        Reconcile the project state with the desired config.
-        Supports both 'name' and 'kind:name' syntax.
+        Resolve the (name, kind, tool) assets the project should have,
+        without touching the filesystem. Supports both 'name' and
+        'kind:name' syntax.
         """
         project_config_path = get_project_config_path(self.project_dir)
         if not project_config_path.exists():
-            return []
+            return set()
 
         project_config = load_model(ProjectConfig, project_config_path)
-        project_state_path = get_project_state_path(self.project_dir)
-        project_state = load_model(ProjectState, project_state_path)
-
         all_available = self.catalog.list_assets()
 
         def find_assets(identifier: str) -> List[Tuple[AssetKind, str, Path]]:
@@ -104,6 +102,18 @@ class MAAMService:
         for tool_name, tool_cfg in project_config.tools.items():
             for ident in tool_cfg.additional_assets:
                 add_desired(ident, tool_limit=tool_name)
+
+        return desired
+
+    def sync(self) -> List[DeploymentRecord]:
+        """Reconcile the project state with the desired config."""
+        project_config_path = get_project_config_path(self.project_dir)
+        if not project_config_path.exists():
+            return []
+
+        project_state_path = get_project_state_path(self.project_dir)
+        project_state = load_model(ProjectState, project_state_path)
+        desired = self.resolve_desired()
 
         # 3. Reconcile
         new_state = ProjectState()

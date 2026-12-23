@@ -21,9 +21,15 @@ Requires Python 3.12+ and `uv`.
 git clone <repo-url>
 cd my-agentic-assets-manager
 
-# Install dependencies and CLI
-uv sync
+# Install the `maam` CLI globally in editable mode
+# (source changes take effect immediately; no reinstall needed)
+uv tool install --editable .
+
+# Or, for development (also syncs dev dependencies and runs a health check)
+just setup
 ```
+
+Re-run `uv tool install --editable --reinstall .` (or `just install`) only if you change dependencies or entry points in `pyproject.toml`.
 
 ## Getting Started
 
@@ -44,7 +50,20 @@ uv sync
      - my-cool-skill
    ```
 
-4. **Synchronize:**
+4. **See What Your Agents Will Load (optional):**
+   ```bash
+   maam skills available              # claude + opencode, from the current directory
+   maam skills available -a claude    # one agent only
+   maam skills available --catalog    # also list every skill in the maam catalog
+   ```
+   Read-only. For each agent it lists the skills that load automatically when you start it in this directory, using that agent's own discovery rules:
+
+   - **claude:** `~/.claude/skills`, project `.claude/skills` (current directory up to the git root), and skills from enabled plugins (user-scope, or project-scope for this path).
+   - **opencode:** `~/.claude/skills`, `~/.agents/skills`, `~/.config/opencode/skills`, and `.claude/skills`, `.agents/skills`, `.opencode/skills` from the current directory up to `/`. Skills shadowed by a higher-precedence source are marked `overridden`.
+
+   If the directory has a `.maam/project.yaml`, it also shows what `maam sync` deploys (with deployed status). Built-in and bundled skills, `.claude/commands`, and `skills` entries in `opencode.json` aren't listed.
+
+5. **Synchronize:**
    ```bash
    maam sync
    ```
@@ -86,7 +105,7 @@ Check the `examples/` directory for:
 ## Health and Portability
 
 - **Doctor:** Run `maam doctor` to check for broken symlinks, missing sources, or config errors.
-- **Portability:** Use `maam export backup.yaml` and `maam import-config backup.yaml` to move your setup between machines.
+- **Portability:** Use `maam export backup.yaml` and `maam import backup.yaml` to move your setup between machines.
 
 ## Development
 

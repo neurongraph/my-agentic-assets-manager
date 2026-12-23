@@ -2,11 +2,11 @@ default:
     @just --list
 
 install:
-    uv tool install --reinstall .
+    uv tool install --editable --reinstall .
 
 setup:
     uv sync
-    uv tool install --reinstall .
+    uv tool install --editable --reinstall .
     maam doctor
 
 sync:
